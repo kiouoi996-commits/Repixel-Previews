@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#050812">
+<title>PRISMA — Caustic Glass Field — Repixel</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #050812;
+  }
+  main {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    isolation: isolate;
+    background: #050812;
+  }
+  canvas.prisma-caustic-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<main id="host" aria-label="Interactive fluted caustic glass background"></main>
+<script>
+(() => {
+  const VERT = `#version 300 es
+  in vec2 a_pos;
+  out vec2 v_uv;
+  void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+  }`;
+
+  const FRAG = `#version 300 es
+  precision highp float;
+  in vec2 v_uv;
+  out vec4 outColor;
+
+  uniform vec2 u_resolution;
+  uniform float u_theta;
+  uniform vec2 u_pointer;
+  uniform float u_influence;
+  uniform float u_anchorX;
+
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float evalCaustic(vec2 r, float theta, float dispShift, float fluteCurve, float lensG) {
+    vec2 c = vec2(r.x + dispShift * (0.55 + 0.90 * fluteCurve), r.y - dispShift * 0.42);
+    float s = c.x * 0.74 - c.y * 0.67;
+    float t = c.x * 0.67 + c.y * 0.74;
+
+    float curve1 = t
+      - 0.12 * sin(s * 2.7 + theta)
+      - 0.062 * cos(s * 4.9 - theta * 2.0)
+      + 0.035 * sin(s * 7.6 + theta + 0.6 * cos(t * 4.0));
+    float curve2 = (t - 0.145)
+      + 0.105 * cos(s * 3.1 - theta)
+      - 0.052 * sin(s * 5.8 + theta * 2.0);
+    float curve3 = (t + 0.155)
+      - 0.088 * sin(s * 3.8 + theta * 2.0)
+      + 0.044 * cos(s * 6.4 - theta);
+
+    float shimmer = 0.62 + 0.38 * sin(s * 6.2 - theta + 1.8 * sin(t * 7.5 + theta));
+
+    float core1 = exp(-pow(curve1 / 0.040, 2.0)) * (0.85 + 0.35 * shimmer);
+    float core2 = exp(-pow(curve2 / 0.035, 2.0)) * (0.72 + 0.28 * cos(s * 5.0 + theta));
+    float core3 = exp(-pow(curve3 / 0.046, 2.0)) * 0.50;
+
+    float halo = 0.26 * exp(-pow(curve1 / 0.18, 2.0))
+               + 0.19 * exp(-pow(curve2 / 0.16, 2.0))
+               + 0.11 * exp(-pow(curve3 / 0.19, 2.0));
+
+    float boost = 1.0 + 0.68 * lensG;
+    return (core1 * 1.06 + core2 * 0.86 + core3 * 0.56) * boost + halo * (1.0 + 0.34 * lensG);
+  }
+
+  void main() {
+    // Map viewport into 1600x900 cover-scaled design space
+    vec2 px = vec2(v_uv.x, 1.0 - v_uv.y) * u_resolution;
+    float designW = 1600.0;
+    float designH = 900.0;
+    float scale = max(u_resolution.x / designW, u_resolution.y / designH);
+    float scaledW = designW * scale;
+    float scaledH = designH * scale;
+    float ox = (u_resolution.x - scaledW) * u_anchorX;
+    float oy = (u_resolution.y - scaledH) * 0.5;
+    vec2 dp = (px - vec2(ox, oy)) / scale;
+    vec2 uv = dp / vec2(designW, designH);
+
+    float X = uv.x;
+    float Y = uv.y;
+    vec2 A = vec2((X - 0.5) * (16.0 / 9.0), Y - 0.5);
+
+    // 26 architectural vertical fluted glass reeds
+    float flutePhase = fract(X * 26.0);
+    float fluteCurve = sin(6.28318530718 * flutePhase);
+    float fluteRimL = exp(-pow((flutePhase - 0.11) / 0.026, 2.0));
+    float fluteRimR = exp(-pow((flutePhase - 0.89) / 0.034, 2.0));
+    float fluteBody = 0.5 + 0.5 * cos(6.28318530718 * (flutePhase - 0.5));
+    float fluteSeam = exp(-pow(flutePhase / 0.017, 2.0)) + exp(-pow((1.0 - flutePhase) / 0.017, 2.0));
+
+    // Composition envelope with quiet upper-left reading zone
+    float perp = (X - 0.56) * 0.66 + (Y - 0.54) * 0.75;
+    float quietUL = 1.0 - 0.91 * exp(-(pow((X - 0.14) / 0.34, 2.0) + pow((Y - 0.18) / 0.34, 2.0)));
+    float bandEnv = exp(-pow((perp - 0.02) / 0.35, 2.0));
+    float secEnv = 0.44 * exp(-pow((perp + 0.34) / 0.24, 2.0));
+    float compMask = quietUL * (0.04 + 0.96 * clamp(bandEnv + secEnv, 0.0, 1.0));
+
+    // Deep obsidian-indigo architectural substrate
+    vec3 baseCol = vec3(
+      4.5 + 4.0 * Y + 3.5 * X * (1.0 - 0.3 * Y),
+      7.5 + 7.5 * Y + 5.5 * X * (1.0 - 0.25 * Y),
+      16.5 + 14.5 * Y + 10.5 * X * (1.0 - 0.2 * Y)
+    );
+
+    // Localized Gaussian refractive lens around smoothed pointer
+    vec2 pA = vec2((u_pointer.x - 0.5) * (16.0 / 9.0), u_pointer.y - 0.5);
+    vec2 d = A - pA;
+    float r2 = dot(d, d);
+    float lensG = u_influence * exp(-r2 / (2.0 * 0.245 * 0.245));
+
+    vec2 warp = vec2(-d.y * 0.13 + d.x * 0.21, d.x * 0.13 + d.y * 0.21) * lensG;
+    float fluteRefract = 0.054 * fluteCurve * (1.0 + 0.52 * lensG);
+    vec2 Rpos = vec2(A.x + fluteRefract + warp.x, A.y + warp.y);
+
+    float disp = 0.025 * (1.0 + 1.35 * lensG);
+    float cR = evalCaustic(Rpos, u_theta, -disp * 1.12, fluteCurve, lensG);
+    float cG = evalCaustic(Rpos, u_theta, 0.0, fluteCurve, lensG);
+    float cB = evalCaustic(Rpos, u_theta, disp * 1.22, fluteCurve, lensG);
+
+    float m = compMask * (1.0 + 0.26 * lensG);
+    cR *= m; cG *= m; cB *= m;
+
+    vec3 col = baseCol + vec3(
+      260.0 * cR + 36.0 * cG + 84.0 * cB,
+      102.0 * cR + 232.0 * cG + 72.0 * cB,
+      48.0 * cR + 190.0 * cG + 272.0 * cB
+    );
+
+    float localLum = clamp(0.32 * cR + 0.42 * cG + 0.26 * cB, 0.0, 2.0);
+    float glintL = fluteRimL * (0.032 + 0.46 * localLum + 0.40 * lensG);
+    float glintR = fluteRimR * (0.016 + 0.18 * localLum + 0.18 * lensG);
+    float bodySheen = fluteBody * (0.014 + 0.048 * localLum + 0.03 * lensG);
+
+    col += glintL * vec3(230.0, 242.0, 255.0)
+         + glintR * vec3(170.0, 200.0, 248.0)
+         + bodySheen * vec3(42.0, 68.0, 98.0);
+
+    col *= (1.0 - 0.44 * fluteSeam);
+
+    float vig = clamp(1.0 - 0.44 * (pow(X - 0.54, 2.0) * 1.45 + pow(Y - 0.50, 2.0) * 1.55), 0.38, 1.0);
+    float grain = (hash12(floor(gl_FragCoord.xy)) - 0.5) * 3.0;
+
+    col = vec3(
+      col.r / (1.0 + col.r / 345.0),
+      col.g / (1.0 + col.g / 355.0),
+      col.b / (1.0 + col.b / 370.0)
+    ) * vig + grain;
+
+    outColor = vec4(clamp(col / 255.0, 0.0, 1.0), 1.0);
+  }`;
+
+  function mountCausticGlass(host, options = {}) {
+    const anchorX = typeof options.anchorX === 'number' ? options.anchorX : 0.62;
+    const prevPos = host.style.position;
+    const prevIso = host.style.isolation;
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    host.style.isolation = 'isolate';
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'prisma-caustic-canvas';
+    canvas.setAttribute('aria-hidden', 'true');
+    host.prepend(canvas);
+
+    const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+    let ctx2d = null;
+    let prog = null, vao = null, uRes = null, uTheta = null, uPtr = null, uInf = null, uAnchor = null;
+
+    if (gl) {
+      const compile = (type, src) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          gl.deleteShader(s);
+          return null;
+        }
+        return s;
+      };
+      const vs = compile(gl.VERTEX_SHADER, VERT);
+      const fs = compile(gl.FRAGMENT_SHADER, FRAG);
+      if (vs && fs) {
+        prog = gl.createProgram();
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          vao = gl.createVertexArray();
+          gl.bindVertexArray(vao);
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+          const loc = gl.getAttribLocation(prog, 'a_pos');
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+          uRes = gl.getUniformLocation(prog, 'u_resolution');
+          uTheta = gl.getUniformLocation(prog, 'u_theta');
+          uPtr = gl.getUniformLocation(prog, 'u_pointer');
+          uInf = gl.getUniformLocation(prog, 'u_influence');
+          uAnchor = gl.getUniformLocation(prog, 'u_anchorX');
+        } else {
+          prog = null;
+        }
+      }
+    }
+    if (!prog) ctx2d = canvas.getContext('2d');
+
+    let width = 1, height = 1, dpr = 1;
+    let phase = 0, lastTs = 0, lastPaint = 0;
+    let ptrTarget = { x: 0.58, y: 0.52 }, ptrCurr = { x: 0.58, y: 0.52 };
+    let infTarget = 0, infCurr = 0;
+    let rafId = 0, paused = false, visible = true, disposed = false;
+
+    const rmq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let reducedMotion = rmq.matches;
+
+    function resize() {
+      const rect = host.getBoundingClientRect();
+      width = Math.max(1, rect.width);
+      height = Math.max(1, rect.height);
+      const maxPixels = 2600000;
+      const capDpr = Math.min(window.devicePixelRatio || 1, 1.6);
+      const areaDpr = Math.sqrt(maxPixels / (width * height));
+      dpr = Math.max(0.75, Math.min(capDpr, areaDpr));
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
+      if (gl && prog) gl.viewport(0, 0, canvas.width, canvas.height);
+      if (reducedMotion || paused) draw(reducedMotion ? 0 : phase);
+    }
+
+    function draw2DFallback(theta) {
+      if (!ctx2d) return;
+      const w = canvas.width, h = canvas.height;
+      const grad = ctx2d.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0, '#050812');
+      grad.addColorStop(0.55, '#091426');
+      grad.addColorStop(1, '#070E1C');
+      ctx2d.fillStyle = grad;
+      ctx2d.fillRect(0, 0, w, h);
+
+      const flutes = width < 700 ? 16 : 26;
+      const fw = w / flutes;
+      for (let i = 0; i < flutes; i++) {
+        const x = i * fw;
+        const u = (i + 0.5) / flutes;
+        const wave = Math.sin(u * 5.2 + theta) * 0.5 + 0.5;
+        const g = ctx2d.createLinearGradient(x, 0, x, h);
+        g.addColorStop(0, 'rgba(5,8,18,0)');
+        g.addColorStop(0.42 + wave * 0.12, `rgba(83,230,232,${(0.10 + 0.16 * u).toFixed(3)})`);
+        g.addColorStop(0.56 + wave * 0.10, `rgba(255,158,100,${(0.08 + 0.14 * u).toFixed(3)})`);
+        g.addColorStop(0.72, `rgba(111,124,255,${(0.08 + 0.12 * u).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(5,8,18,0)');
+        ctx2d.fillStyle = g;
+        ctx2d.fillRect(x, 0, fw - 1, h);
+        ctx2d.fillStyle = 'rgba(220,238,255,0.06)';
+        ctx2d.fillRect(x + fw * 0.11, 0, Math.max(1, fw * 0.03), h);
+      }
+    }
+
+    function draw(theta) {
+      if (gl && prog) {
+        gl.useProgram(prog);
+        gl.bindVertexArray(vao);
+        gl.uniform2f(uRes, canvas.width, canvas.height);
+        gl.uniform1f(uTheta, theta);
+        gl.uniform2f(uPtr, ptrCurr.x, ptrCurr.y);
+        gl.uniform1f(uInf, reducedMotion ? 0.0 : infCurr);
+        gl.uniform1f(uAnchor, anchorX);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      } else {
+        draw2DFallback(theta);
+      }
+    }
+
+    function mapPointer(e) {
+      const rect = host.getBoundingClientRect();
+      const lx = e.clientX - rect.left;
+      const ly = e.clientY - rect.top;
+      const scale = Math.max(rect.width / 1600, rect.height / 900);
+      const sw = 1600 * scale, sh = 900 * scale;
+      const ox = (rect.width - sw) * anchorX;
+      const oy = (rect.height - sh) * 0.5;
+      return {
+        x: Math.max(0, Math.min(1, (lx - ox) / sw)),
+        y: Math.max(0, Math.min(1, (ly - oy) / sh))
+      };
+    }
+
+    function onPointerMove(e) {
+      if (reducedMotion || e.pointerType === 'touch') return;
+      const p = mapPointer(e);
+      ptrTarget.x = p.x;
+      ptrTarget.y = p.y;
+      infTarget = 1;
+    }
+
+    function onPointerLeave() {
+      infTarget = 0;
+    }
+
+    function tick(ts) {
+      rafId = 0;
+      if (disposed || paused || !visible || document.hidden || reducedMotion) return;
+      if (!lastTs) lastTs = ts;
+      const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
+      lastTs = ts;
+
+      phase = (phase + (Math.PI * 2 * dt) / 8.0) % (Math.PI * 2);
+      const posK = 1 - Math.exp(-11 * dt);
+      const infK = 1 - Math.exp(-7 * dt);
+      ptrCurr.x += (ptrTarget.x - ptrCurr.x) * posK;
+      ptrCurr.y += (ptrTarget.y - ptrCurr.y) * posK;
+      infCurr += (infTarget - infCurr) * infK;
+
+      if (ts - lastPaint >= 31) {
+        lastPaint = ts;
+        draw(phase);
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function schedule() {
+      if (!rafId && !disposed && !paused && visible && !document.hidden && !reducedMotion) {
+        lastTs = 0;
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    function onVisibility() {
+      if (document.hidden) {
+        infTarget = 0;
+        infCurr = 0;
+        lastTs = 0;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      } else {
+        schedule();
+      }
+    }
+
+    function onPageShow(e) {
+      if (e.persisted) { lastTs = 0; resize(); schedule(); }
+    }
+
+    function onMotionChange(e) {
+      reducedMotion = e.matches;
+      if (reducedMotion) {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        infTarget = 0; infCurr = 0;
+        draw(0);
+      } else {
+        schedule();
+      }
+    }
+
+    const ro = new ResizeObserver(resize);
+    ro.observe(host);
+
+    const io = new IntersectionObserver((entries) => {
+      visible = entries.some((en) => en.isIntersecting);
+      if (!visible && rafId) { cancelAnimationFrame(rafId); rafId = 0; lastTs = 0; }
+      else schedule();
+    }, { threshold: 0.01 });
+    io.observe(host);
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerleave', onPointerLeave, { passive: true });
+    window.addEventListener('blur', onPointerLeave, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
+    rmq.addEventListener('change', onMotionChange);
+
+    resize();
+    draw(0);
+    schedule();
+
+    return {
+      pause() {
+        paused = true;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        lastTs = 0;
+      },
+      resume() {
+        if (disposed) return;
+        paused = false;
+        schedule();
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        ro.disconnect();
+        io.disconnect();
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerleave', onPointerLeave);
+        window.removeEventListener('blur', onPointerLeave);
+        document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('pageshow', onPageShow);
+        rmq.removeEventListener('change', onMotionChange);
+        canvas.remove();
+        host.style.position = prevPos;
+        host.style.isolation = prevIso;
+      }
+    };
+  }
+
+  window.prismaCausticControl = mountCausticGlass(document.getElementById('host'));
+})();
+</script>
+</body>
+</html>
